@@ -1,0 +1,382 @@
+plugins {
+    java
+}
+
+group = "de.spark"
+version = "1.0.0"
+
+repositories {
+    maven("https://repo.papermc.io/repository/maven-public/")
+}
+
+dependencies {
+    compileOnly("io.papermc.paper:paper-api:26.3.build.+")
+}
+
+java {
+    toolchain.languageVersion.set(JavaLanguageVersion.of(25))
+}
+
+tasks.withType<JavaCompile>().configureEach {
+    options.encoding = "UTF-8"
+}
+rootProject.name = "SparkInventory"
+name: SparkInventory
+version: 1.0.0
+main: de.spark.inventory.SparkInventory
+api-version: '26.3'
+author: Spark
+
+commands:
+  invsee:
+    description: Spielerinventar ansehen
+    usage: /invsee <Spieler>
+  endersee:
+    description: Enderchest ansehen
+    usage: /endersee <Spieler>
+
+permissions:
+  sparkinventory.admin:
+    default: op
+    children:
+      sparkinventory.invsee: true
+      sparkinventory.invsee.edit: true
+      sparkinventory.endersee: true
+      sparkinventory.endersee.edit: true
+
+  sparkinventory.invsee:
+    default: op
+  sparkinventory.invsee.edit:
+    default: op
+  sparkinventory.endersee:
+    default: op
+  sparkinventory.endersee.edit:
+    default: op
+    
+package de.spark.inventory;
+
+import net.kyori.adventure.text.Component;
+import org.bukkit.Bukkit;
+import org.bukkit.Material;
+import org.bukkit.command.Command;
+import org.bukkit.command.CommandSender;
+import org.bukkit.entity.Player;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.Listener;
+import org.bukkit.event.inventory.InventoryClickEvent;
+import org.bukkit.event.inventory.InventoryCloseEvent;
+import org.bukkit.event.inventory.InventoryDragEvent;
+import org.bukkit.event.player.PlayerQuitEvent;
+import org.bukkit.inventory.Inventory;
+import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.PlayerInventory;
+import org.bukkit.plugin.java.JavaPlugin;
+
+import java.util.HashMap;
+import java.util.Map;
+import java.util.UUID;
+
+public final class SparkInventory extends JavaPlugin
+        implements Listener {
+
+    private final Map<UUID, ViewSession> sessions =
+            new HashMap<>();
+
+    private record ViewSession(
+            UUID targetId,
+            Inventory inventory,
+            boolean ender,
+            boolean editable
+    ) {}
+
+    @Override
+    public void onEnable() {
+        Bukkit.getPluginManager().registerEvents(this, this);
+
+        if (getCommand("invsee") != null) {
+            getCommand("invsee").setExecutor(this::onCommand);
+        }
+
+        if (getCommand("endersee") != null) {
+            getCommand("endersee").setExecutor(this::onCommand);
+        }
+
+        getLogger().info("SparkInventory wurde aktiviert!");
+    }
+
+    @Override
+    public void onDisable() {
+        for (Player viewer : Bukkit.getOnlinePlayers()) {
+            ViewSession session = sessions.get(viewer.getUniqueId());
+
+            if (session != null) {
+                saveSession(viewer, session);
+                viewer.closeInventory();
+            }
+        }
+
+        sessions.clear();
+    }
+
+    private boolean onCommand(
+            CommandSender sender,
+            Command command,
+            String label,
+            String[] args
+    ) {
+        if (!(sender instanceof Player viewer)) {
+            sender.sendMessage("Dieser Befehl ist nur ingame verfügbar.");
+            return true;
+        }
+
+        boolean ender = command.getName()
+                .equalsIgnoreCase("endersee");
+
+        String base = ender
+                ? "sparkinventory.endersee"
+                : "sparkinventory.invsee";
+
+        if (!viewer.hasPermission(base)) {
+            viewer.sendMessage("§cDafür hast du keine Berechtigung!");
+            return true;
+        }
+
+        if (args.length != 1) {
+            viewer.sendMessage("§cBenutzung: /"
+                    + command.getName() + " <Spieler>");
+            return true;
+        }
+
+        Player target = Bukkit.getPlayerExact(args[0]);
+
+        if (target == null) {
+            for (Player online : Bukkit.getOnlinePlayers()) {
+                if (online.getName().equalsIgnoreCase(args[0])) {
+                    target = online;
+                    break;
+                }
+            }
+        }
+
+        if (target == null) {
+            viewer.sendMessage("§cDieser Spieler ist nicht online!");
+            return true;
+        }
+
+        if (target.equals(viewer)) {
+            viewer.sendMessage("§cDu kannst dein eigenes Inventar nicht öffnen.");
+            return true;
+        }
+
+        boolean editable = viewer.hasPermission(base + ".edit");
+
+        Inventory gui = Bukkit.createInventory(
+                null,
+                ender ? 27 : 54,
+                Component.text(
+                        (ender ? "Enderchest: " : "Inventar: ")
+                                + target.getName()
+                )
+        );
+
+        if (ender) {
+            for (int i = 0; i < 27; i++) {
+                gui.setItem(i, cloneItem(
+                        target.getEnderChest().getItem(i)
+                ));
+            }
+        } else {
+            PlayerInventory inv = target.getInventory();
+
+            for (int i = 0; i < 36; i++) {
+                gui.setItem(i, cloneItem(inv.getItem(i)));
+            }
+
+            ItemStack[] armor = inv.getArmorContents();
+
+            for (int i = 0; i < 4; i++) {
+                gui.setItem(45 + i, cloneItem(armor[i]));
+            }
+
+            gui.setItem(50, cloneItem(inv.getItemInOffHand()));
+        }
+
+        ViewSession session = new ViewSession(
+                target.getUniqueId(),
+                gui,
+                ender,
+                editable
+        );
+
+        sessions.put(viewer.getUniqueId(), session);
+
+        viewer.openInventory(gui);
+
+        viewer.sendMessage("§aDu siehst jetzt das "
+                + (ender ? "Enderchest" : "Inventar")
+                + " von §e" + target.getName());
+
+        if (!editable) {
+            viewer.sendMessage("§7Du hast nur Leserechte.");
+        }
+
+        return true;
+    }
+
+    private ItemStack cloneItem(ItemStack item) {
+        return item == null ? null : item.clone();
+    }
+
+    private boolean editableSlot(int slot, boolean ender) {
+        if (ender) {
+            return slot >= 0 && slot < 27;
+        }
+
+        return (slot >= 0 && slot < 36)
+                || (slot >= 45 && slot <= 48)
+                || slot == 50;
+    }
+
+    @EventHandler
+    public void onClick(InventoryClickEvent event) {
+        if (!(event.getWhoClicked() instanceof Player viewer)) {
+            return;
+        }
+
+        ViewSession session = sessions.get(viewer.getUniqueId());
+
+        if (session == null
+                || event.getView().getTopInventory()
+                != session.inventory()) {
+            return;
+        }
+
+        if (!session.editable()) {
+            event.setCancelled(true);
+            return;
+        }
+
+        int slot = event.getRawSlot();
+
+        if (slot < session.inventory().getSize()) {
+            if (!editableSlot(slot, session.ender())) {
+                event.setCancelled(true);
+            }
+        } else if (event.isShiftClick()) {
+            event.setCancelled(true);
+        }
+    }
+
+    @EventHandler
+    public void onDrag(InventoryDragEvent event) {
+        if (!(event.getWhoClicked() instanceof Player viewer)) {
+            return;
+        }
+
+        ViewSession session = sessions.get(viewer.getUniqueId());
+
+        if (session == null
+                || event.getView().getTopInventory()
+                != session.inventory()) {
+            return;
+        }
+
+        if (!session.editable()) {
+            event.setCancelled(true);
+            return;
+        }
+
+        for (int slot : event.getRawSlots()) {
+            if (slot < session.inventory().getSize()
+                    && !editableSlot(slot, session.ender())) {
+                event.setCancelled(true);
+                return;
+            }
+        }
+    }
+
+    @EventHandler
+    public void onClose(InventoryCloseEvent event) {
+        if (!(event.getPlayer() instanceof Player viewer)) {
+            return;
+        }
+
+        ViewSession session = sessions.get(viewer.getUniqueId());
+
+        if (session == null
+                || event.getInventory() != session.inventory()) {
+            return;
+        }
+
+        sessions.remove(viewer.getUniqueId());
+        saveSession(viewer, session);
+    }
+
+    private void saveSession(Player viewer, ViewSession session) {
+        if (!session.editable()) {
+            return;
+        }
+
+        Player target = Bukkit.getPlayer(session.targetId());
+
+        if (target == null) {
+            viewer.sendMessage(
+                    "§cSpieler offline. Änderungen konnten nicht gespeichert werden."
+            );
+            return;
+        }
+
+        Inventory gui = session.inventory();
+
+        if (session.ender()) {
+            Inventory ender = target.getEnderChest();
+
+            for (int i = 0; i < 27; i++) {
+                ender.setItem(i, cloneItem(gui.getItem(i)));
+            }
+        } else {
+            PlayerInventory inv = target.getInventory();
+
+            ItemStack[] storage = new ItemStack[36];
+
+            for (int i = 0; i < 36; i++) {
+                storage[i] = cloneItem(gui.getItem(i));
+            }
+
+            inv.setStorageContents(storage);
+
+            ItemStack[] armor = new ItemStack[4];
+
+            for (int i = 0; i < 4; i++) {
+                armor[i] = cloneItem(gui.getItem(45 + i));
+            }
+
+            inv.setArmorContents(armor);
+            inv.setItemInOffHand(cloneItem(gui.getItem(50)));
+        }
+
+        viewer.sendMessage("§aÄnderungen wurden gespeichert!");
+    }
+
+    @EventHandler
+    public void onQuit(PlayerQuitEvent event) {
+        Player player = event.getPlayer();
+        ViewSession ownSession = sessions.remove(player.getUniqueId());
+
+        if (ownSession != null) {
+            saveSession(player, ownSession);
+        }
+
+        for (Player viewer : Bukkit.getOnlinePlayers()) {
+            ViewSession session = sessions.get(viewer.getUniqueId());
+
+            if (session != null
+                    && session.targetId().equals(player.getUniqueId())) {
+                viewer.closeInventory();
+                viewer.sendMessage(
+                        "§cDer beobachtete Spieler hat den Server verlassen."
+                );
+            }
+        }
+    }
+}
